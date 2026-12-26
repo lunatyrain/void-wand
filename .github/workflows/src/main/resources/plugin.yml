@@ -1,0 +1,11 @@
+name: VoidWand
+version: '1.0'
+main: me.voidwand.VoidWand
+api-version: '26.2'
+commands:
+  voidwand:
+    description: Get the Void Wand
+    permission: voidwand.give
+permissions:
+  voidwand.give:
+    default: op
