@@ -53,6 +53,7 @@ public class VoidWand extends JavaPlugin implements Listener {
     @Override
     public void onDisable() {
         new ArrayList<>(trapped).forEach(this::release);
+        new ArrayList<>(eaten).forEach(this::spit);
         displays.forEach(Entity::remove);
         displays.clear();
     }
@@ -63,6 +64,7 @@ public class VoidWand extends JavaPlugin implements Listener {
         ItemStack wand = new ItemStack(Material.BLAZE_ROD);
         ItemMeta meta = wand.getItemMeta();
         meta.displayName(Component.text("Void Wand", NamedTextColor.DARK_PURPLE));
+        meta.setItemModel(new NamespacedKey("voidwand", "wand"));
         meta.getPersistentDataContainer().set(key, PersistentDataType.BYTE, (byte) 1);
         wand.setItemMeta(meta);
         p.getInventory().addItem(wand);
@@ -179,6 +181,55 @@ public class VoidWand extends JavaPlugin implements Listener {
         }
     }
 
+    private final Set<Entity> eaten = new HashSet<>();
+
+    /** Hides the target from other players. Nothing is deleted. */
+    private void devour(Entity e) {
+        if (!eaten.add(e)) return;
+        for (Player viewer : getServer().getOnlinePlayers())
+            if (!viewer.equals(e)) viewer.hideEntity(this, e);
+        Location at = e.getLocation().add(0, e.getHeight() / 2, 0);
+        float size = (float) Math.max(1.8, e.getHeight() * 1.6);
+        ItemDisplay maw = at.getWorld().spawn(at, ItemDisplay.class, d -> {
+            d.setItemStack(model("maw"));
+            d.setBillboard(Display.Billboard.CENTER);
+            d.setBrightness(new Display.Brightness(15, 15));
+            d.setTransformation(flat(0.1f));
+            d.setPersistent(false);
+        });
+        displays.add(maw);
+        at.getWorld().playSound(at, "voidwand:devour", 2f, 0.85f + random.nextFloat() * 0.3f);
+        at.getWorld().spawnParticle(Particle.REVERSE_PORTAL, at, 80, 0.3, 0.5, 0.3, 0.2);
+        animate(maw, size, 1);
+        animate(maw, 0f, 10);
+        getServer().getScheduler().runTaskLater(this, () -> {
+            maw.remove();
+            displays.remove(maw);
+        }, 18);
+    }
+
+    private Transformation flat(float size) {
+        return new Transformation(new Vector3f(), new Quaternionf(), new Vector3f(size, size, 0.001f), new Quaternionf());
+    }
+
+    private void animate(Display d, float size, long delay) {
+        getServer().getScheduler().runTaskLater(this, () -> {
+            d.setInterpolationDelay(0);
+            d.setInterpolationDuration(7);
+            d.setTransformation(flat(size));
+        }, delay);
+    }
+
+    private void spit(Entity e) {
+        if (!eaten.remove(e)) return;
+        for (Player viewer : getServer().getOnlinePlayers()) viewer.showEntity(this, e);
+    }
+
+    @EventHandler
+    public void onQuit(org.bukkit.event.player.PlayerQuitEvent e) {
+        release(e.getPlayer());
+    }
+
     private void trap(LivingEntity le) {
         trapped.add(le);
         le.addPotionEffect(new PotionEffect(PotionEffectType.SLOWNESS, 10, 3, false, false));
@@ -196,6 +247,7 @@ public class VoidWand extends JavaPlugin implements Listener {
 
     private void release(LivingEntity le) {
         trapped.remove(le);
+        spit(le);
         AttributeInstance jump = le.getAttribute(Attribute.JUMP_STRENGTH);
         if (jump != null) jump.removeModifier(key);
         le.setFreezeTicks(0);
@@ -206,6 +258,7 @@ public class VoidWand extends JavaPlugin implements Listener {
         Map<List<Integer>, Double> cells = new HashMap<>();
         List<Piece> pieces = plan(center, cells);
         Set<LivingEntity> held = new HashSet<>();
+        Set<Entity> loose = new HashSet<>(); // swallowed items and projectiles
         Display[] shown = new Display[pieces.size()];
         w.playSound(center, "voidwand:charge", 3f, 1f);
 
@@ -249,24 +302,32 @@ public class VoidWand extends JavaPlugin implements Listener {
                     }
                 }
                 spiral(center, r * 0.7, tick * 0.08);
-                Set<LivingEntity> inside = new HashSet<>();
+                // once swallowed, victims stay gone until the void collapses
+                held.removeIf(le -> {
+                    boolean gone = !le.isValid() || le.isDead() || !le.getWorld().equals(w)
+                            || le.getLocation().distance(center) > RADIUS + 8;
+                    if (gone) release(le);
+                    return gone;
+                });
                 for (Entity en : w.getNearbyEntities(center, r, 14, r)) {
-                    if (!(en instanceof LivingEntity le) || en.equals(caster) || en instanceof ArmorStand || le.isDead()) continue;
-                    if (le instanceof Player t && (!w.getPVP() || t.getGameMode() == GameMode.CREATIVE
+                    if (en instanceof Display || en instanceof ArmorStand || en.equals(caster) || en.isDead()) continue;
+                    if (en instanceof Player t && (!w.getPVP() || t.getGameMode() == GameMode.CREATIVE
                             || t.getGameMode() == GameMode.SPECTATOR)) continue;
-                    Location l = le.getLocation();
+                    Location l = en.getLocation();
                     Double top = cells.get(List.of(l.getBlockX(), l.getBlockZ()));
-                    if (top == null || l.getY() - top > 1.3 || l.getY() - top < -0.6
+                    if (top == null || l.getY() - top > 3 || l.getY() - top < -0.6
                             || Math.hypot(l.getX() - center.getX(), l.getZ() - center.getZ()) > r) continue;
-                    inside.add(le);
+                    devour(en);
+                    if (en instanceof LivingEntity le) held.add(le);
+                    else loose.add(en);
+                }
+                for (LivingEntity le : held) {
                     trap(le);
                     le.addPotionEffect(new PotionEffect(PotionEffectType.DARKNESS, 40, 0, false, false));
                     if (tick % 10 == 0) le.damage(DAMAGE, caster);
                 }
-                held.stream().filter(le -> !inside.contains(le)).forEach(VoidWand.this::release);
-                held.clear();
-                held.addAll(inside);
                 if (++tick >= LIFE_TICKS) {
+                    loose.forEach(VoidWand.this::spit);
                     for (LivingEntity le : held) {
                         release(le);
                         le.damage(8, caster);
