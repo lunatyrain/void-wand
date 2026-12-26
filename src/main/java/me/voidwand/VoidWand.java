@@ -31,10 +31,10 @@ import java.util.*;
 public class VoidWand extends JavaPlugin implements Listener {
     private static final int RADIUS = 10;
     private static final int GROW_TICKS = 30;
-    private static final int LIFE_TICKS = 160;
+    private static final int LIFE_TICKS = 240;
     private static final long COOLDOWN_MS = 12000;
     private static final double DAMAGE = 4.0; // lava rate: every 10 ticks
-    private static final int STARS_PER_BLOCK = 4; // lower this if clients lag
+    private static final int PULSE_TICKS = 60;
     private final Set<LivingEntity> trapped = new HashSet<>();
 
     private final Map<UUID, Long> cooldowns = new HashMap<>();
@@ -42,7 +42,7 @@ public class VoidWand extends JavaPlugin implements Listener {
     private final Random random = new Random();
     private NamespacedKey key;
 
-    private record Piece(double dist, Location at, Material type, Transformation shape, boolean shard) {}
+    private record Piece(double dist, double max, Location at, String model, Transformation shape, boolean orb) {}
 
     @Override
     public void onEnable() {
@@ -111,127 +111,72 @@ public class VoidWand extends JavaPlugin implements Listener {
                 new Vector3f((float) sx, (float) sy, (float) sz), new Quaternionf());
     }
 
-    private Material starColor() {
-        Material[] c = {Material.PURPLE_CONCRETE, Material.PURPLE_CONCRETE, Material.MAGENTA_CONCRETE,
-                Material.CYAN_CONCRETE, Material.BLUE_CONCRETE};
-        return c[random.nextInt(c.length)];
+    private ItemStack model(String name) {
+        ItemStack item = new ItemStack(Material.PAPER);
+        ItemMeta meta = item.getItemMeta();
+        meta.setItemModel(new NamespacedKey("voidwand", name));
+        item.setItemMeta(meta);
+        return item;
     }
 
     private List<Piece> plan(Location c, Map<List<Integer>, Double> cells) {
         World w = c.getWorld();
         List<Piece> pieces = new ArrayList<>();
-        double phase = random.nextDouble() * 6.28;
-        for (int x = -RADIUS - 2; x <= RADIUS + 2; x++) {
-            for (int z = -RADIUS - 2; z <= RADIUS + 2; z++) {
-                double a = Math.atan2(z, x);
-                double edge = RADIUS * (0.85 + 0.15 * Math.sin(3 * a + phase) + 0.08 * Math.sin(7 * a));
-                if (Math.hypot(x, z) > edge) continue;
+        for (int x = -RADIUS; x <= RADIUS; x++) {
+            for (int z = -RADIUS; z <= RADIUS; z++) {
+                if (Math.hypot(x, z) > RADIUS + 0.5) continue;
                 int bx = c.getBlockX() + x, bz = c.getBlockZ() + z;
                 Double y = surface(w, bx, bz, c.getBlockY() - 1);
                 if (y != null) cells.put(List.of(bx, bz), y);
             }
         }
         int[][] sides = {{-1, 0}, {1, 0}, {0, -1}, {0, 1}};
+        double never = 1000;
         cells.forEach((cell, y) -> {
             int x = cell.get(0), z = cell.get(1);
             double dist = Math.hypot(x + 0.5 - c.getX(), z + 0.5 - c.getZ());
             Location at = new Location(w, x, y, z);
-            pieces.add(new Piece(dist, at, Material.BLACK_CONCRETE, box(0, 0.005, 0, 1, 0.01, 1, 0), false));
-            for (int i = 0; i < STARS_PER_BLOCK; i++) {
-                double sx = random.nextDouble() * 0.9, sz = random.nextDouble() * 0.9;
-                double size = 0.03 + random.nextDouble() * 0.04;
-                pieces.add(new Piece(dist, at, starColor(), box(sx, 0.017, sz, size, 0.004, size, 0), false));
-            }
-            if (random.nextInt(6) == 0) { // green plus-shaped star
-                double sx = 0.2 + random.nextDouble() * 0.6, sz = 0.2 + random.nextDouble() * 0.6;
-                pieces.add(new Piece(dist, at, Material.LIME_CONCRETE, box(sx - 0.15, 0.022, sz - 0.025, 0.3, 0.004, 0.05, 0), false));
-                pieces.add(new Piece(dist, at, Material.LIME_CONCRETE, box(sx - 0.025, 0.023, sz - 0.15, 0.05, 0.004, 0.3, 0), false));
-            }
+            pieces.add(new Piece(dist, never, at, "galaxy" + random.nextInt(4), box(0, 0.005, 0, 1, 0.01, 1, 0), false));
             for (int[] d : sides) {
                 Double other = cells.get(List.of(x + d[0], z + d[1]));
+                double nd = other == null ? never : Math.hypot(x + d[0] + 0.5 - c.getX(), z + d[1] + 0.5 - c.getZ());
                 boolean alongZ = d[0] != 0;
-                if (other == null) { // white rim
-                    pieces.add(new Piece(dist, at, Material.WHITE_CONCRETE, box(
-                            d[0] > 0 ? 0.88 : 0, 0.025, d[1] > 0 ? 0.88 : 0,
-                            alongZ ? 0.12 : 1, 0.03, alongZ ? 1 : 0.12, 0), false));
-                    continue;
+                if (nd > dist) { // rim follows the pulsing edge
+                    pieces.add(new Piece(dist, nd, at, "rim", box(
+                            d[0] > 0 ? 0.88 : 0, 0.02, d[1] > 0 ? 0.88 : 0,
+                            alongZ ? 0.12 : 1, 0.02, alongZ ? 1 : 0.12, 0), false));
                 }
+                if (other == null || y - other < 0.05) continue;
                 double drop = y - other;
-                if (drop < 0.05) continue;
-                // cover the step face so the void stays unbroken on slopes and cliffs
                 double fx = d[0] > 0 ? 1.002 : d[0] < 0 ? -0.012 : 0;
                 double fz = d[1] > 0 ? 1.002 : d[1] < 0 ? -0.012 : 0;
-                pieces.add(new Piece(dist, at, Material.BLACK_CONCRETE, box(fx, -drop, fz,
-                        alongZ ? 0.01 : 1, drop, alongZ ? 1 : 0.01, 0), false));
-                for (int i = 0; i < Math.min(8, (int) Math.ceil(drop * 3)); i++) {
-                    double along = random.nextDouble() * 0.9, up = -random.nextDouble() * drop;
-                    pieces.add(new Piece(dist, at, starColor(), box(
-                            alongZ ? fx + d[0] * 0.008 : along, up, alongZ ? along : fz + d[1] * 0.008,
-                            alongZ ? 0.008 : 0.05, 0.05, alongZ ? 0.05 : 0.008, 0), false));
+                for (double done = 0; done < drop; done++) { // one tile per block keeps stars unstretched
+                    double h = Math.min(1, drop - done);
+                    pieces.add(new Piece(Math.max(dist, nd), never, at, "galaxy" + random.nextInt(4),
+                            box(fx, -done - h, fz, alongZ ? 0.01 : 1, h, alongZ ? 1 : 0.01, 0), false));
                 }
             }
         });
-        // jagged cracks: white over the void, black where they split open ground
-        for (int i = 0; i < 10; i++) {
-            double base = i * Math.PI / 5 + random.nextDouble() * 0.4;
-            double px = c.getX(), pz = c.getZ(), travelled = 0;
-            while (travelled < RADIUS + 7) {
-                double a = base + (random.nextDouble() - 0.5) * 1.8;
-                double len = 1.2 + random.nextDouble() * 1.5;
-                double nx = px + Math.cos(a) * len, nz = pz + Math.sin(a) * len;
-                // short steps so cracks follow the ground
-                for (double t = 0; t < len; t += 0.4) {
-                    double qx = px + Math.cos(a) * t, qz = pz + Math.sin(a) * t;
-                    int bx = (int) Math.floor(qx), bz = (int) Math.floor(qz);
-                    Double y = surface(w, bx, bz, c.getBlockY() - 1);
-                    if (y == null) continue;
-                    Material m = cells.containsKey(List.of(bx, bz)) ? Material.WHITE_CONCRETE : Material.BLACK_CONCRETE;
-                    Vector3f off = new Quaternionf().rotateY((float) -a).transform(new Vector3f(0, 0, -0.04f));
-                    pieces.add(new Piece(travelled + t, new Location(w, qx, y, qz), m,
-                            box(off.x, 0.03, off.z, Math.min(0.45, len - t), 0.008, 0.08, -a), false));
-                }
-                px = nx;
-                pz = nz;
-                travelled += len * 0.75;
-            }
-        }
-        // floating white rings, each a diamond that faces the viewer
-        for (int i = 0; i < 9; i++) {
+        for (int i = 0; i < 14; i++) { // round floating star rings
             double a = random.nextDouble() * 6.28, dist = random.nextDouble() * RADIUS;
-            Location at = c.clone().add(Math.cos(a) * dist, 1 + random.nextDouble() * 4, Math.sin(a) * dist);
-            double r = 0.15 + random.nextDouble() * 0.25;
-            double[][] corners = {{r, 0, 135}, {0, r, 225}, {-r, 0, 315}, {0, -r, 45}};
-            for (double[] k : corners) {
-                pieces.add(new Piece(dist, at, Material.WHITE_CONCRETE, new Transformation(
-                        new Vector3f((float) k[0], (float) k[1], 0),
-                        new Quaternionf().rotateZ((float) Math.toRadians(k[2])),
-                        new Vector3f((float) (r * 1.41), 0.04f, 0.04f), new Quaternionf()), true));
-            }
+            double size = 0.25 + random.nextDouble() * 0.5;
+            Location at = c.clone().add(Math.cos(a) * dist, 0.8 + random.nextDouble() * 4, Math.sin(a) * dist);
+            pieces.add(new Piece(dist, never, at, "orb",
+                    box(-size / 2, -size / 2, 0, size, size, 0.001, 0), true));
         }
-        // vertical tears ripping up into the sky
-        for (int i = 0; i < 5; i++) {
-            double a = i * Math.PI * 0.4 + random.nextDouble(), dist = RADIUS * 0.8;
-            int bx = (int) Math.floor(c.getX() + Math.cos(a) * dist), bz = (int) Math.floor(c.getZ() + Math.sin(a) * dist);
-            Double y = surface(w, bx, bz, c.getBlockY() - 1);
-            if (y == null) continue;
-            Location at = new Location(w, bx + 0.5, y, bz + 0.5);
-            double yaw = random.nextDouble() * 3.14, up = 0;
-            for (int seg = 0; seg < 5; seg++) {
-                double width = 0.9 - seg * 0.15, h = 1 + random.nextDouble() * 0.6;
-                double shift = random.nextDouble() * 0.5 - 0.25;
-                double[][] parts = {{shift - width / 2, width, 0.03}, {shift - width / 2 - 0.07, 0.07, 0.05},
-                        {shift + width / 2, 0.07, 0.05}};
-                for (int p = 0; p < 3; p++) {
-                    Vector3f off = new Quaternionf().rotateY((float) yaw)
-                            .transform(new Vector3f((float) parts[p][0], 0, (float) (-parts[p][2] / 2)));
-                    pieces.add(new Piece(dist + seg * 0.8, at, p == 0 ? Material.BLACK_CONCRETE : Material.WHITE_CONCRETE,
-                            box(off.x, up, off.z, parts[p][1], h, parts[p][2], yaw), false));
-                }
-                up += h;
-            }
-        }
-        pieces.sort(Comparator.comparingDouble(Piece::dist));
         return pieces;
+    }
+
+    /** Two smooth galaxy arms. */
+    private void spiral(Location c, double radius, double turn) {
+        for (int arm = 0; arm < 2; arm++) {
+            for (double t = 0.1; t <= 1; t += 0.05) {
+                double a = turn + arm * Math.PI + t * 4;
+                Color color = Color.fromRGB((int) (90 + 160 * t), 110, 255);
+                c.getWorld().spawnParticle(Particle.DUST, c.clone().add(Math.cos(a) * radius * t, 0.2, Math.sin(a) * radius * t),
+                        1, 0, 0, 0, 0, new Particle.DustOptions(color, 0.9f));
+            }
+        }
     }
 
     private void trap(LivingEntity le) {
@@ -261,59 +206,49 @@ public class VoidWand extends JavaPlugin implements Listener {
         Map<List<Integer>, Double> cells = new HashMap<>();
         List<Piece> pieces = plan(center, cells);
         Set<LivingEntity> held = new HashSet<>();
-        List<Display> mine = new ArrayList<>();
-        // beam from the wand
-        Location eye = caster.getEyeLocation();
-        Vector path = center.toVector().subtract(eye.toVector());
-        for (double d = 1; d < path.length(); d += 0.4)
-            w.spawnParticle(Particle.END_ROD, eye.clone().add(path.clone().normalize().multiply(d)), 1, 0, 0, 0, 0);
-        w.playSound(center, Sound.BLOCK_END_PORTAL_SPAWN, 1f, 1.4f);
+        Display[] shown = new Display[pieces.size()];
+        w.playSound(center, "voidwand:charge", 3f, 1f);
 
         new BukkitRunnable() {
-            int tick = -20, next = 0;
+            int tick = -20;
 
             @Override
             public void run() {
-                if (tick < 0) { // charge-up: closing spiral and heartbeat
-                    double shrink = -tick / 4.0;
-                    for (int k = 0; k < 4; k++) {
-                        double a = tick * 0.5 + k * Math.PI / 2;
-                        w.spawnParticle(Particle.END_ROD, center.clone().add(Math.cos(a) * shrink,
-                                (20 + tick) * 0.1, Math.sin(a) * shrink), 2, 0.05, 0.05, 0.05, 0);
-                    }
-                    if (tick % 7 == 0) w.playSound(center, Sound.ENTITY_WARDEN_HEARTBEAT, 2f, 0.8f);
+                if (tick < 0) {
+                    spiral(center, -tick / 4.0, tick * 0.5);
                     tick++;
                     return;
                 }
-                if (tick == 0) {
-                    w.strikeLightningEffect(center);
-                    w.playSound(center, Sound.ENTITY_ENDER_DRAGON_GROWL, 1f, 0.6f);
-                }
-                double reach = (RADIUS + 9) * Math.min(1.0, (double) tick / GROW_TICKS);
-                while (next < pieces.size() && pieces.get(next).dist() <= reach) {
-                    Piece piece = pieces.get(next++);
-                    BlockDisplay d = w.spawn(piece.at(), BlockDisplay.class, b -> {
-                        b.setBlock(piece.type().createBlockData());
-                        b.setTransformation(piece.shape());
-                        b.setBrightness(new Display.Brightness(15, 15));
-                        b.setPersistent(false);
-                        if (piece.shard()) b.setBillboard(Display.Billboard.CENTER);
-                    });
-                    mine.add(d);
-                    displays.add(d);
-                }
-                if (tick <= GROW_TICKS) { // shockwave at the leading edge
-                    for (int k = 0; k < 80; k++) {
-                        double a = k * Math.PI / 40;
-                        w.spawnParticle(Particle.END_ROD, center.clone().add(Math.cos(a) * reach, 0.4, Math.sin(a) * reach),
-                                1, 0, 0.3, 0, 0.02);
+                if (tick == 0) w.playSound(center, "voidwand:open", 3f, 1f);
+                if (tick % PULSE_TICKS == 0 && tick < LIFE_TICKS - 40) w.playSound(center, "voidwand:pulse", 3f, 1f);
+                if (tick == LIFE_TICKS - 16) w.playSound(center, "voidwand:collapse", 3f, 1f);
+                double wave = 0.5 + 0.5 * Math.cos(2 * Math.PI * (tick - GROW_TICKS) / PULSE_TICKS);
+                double r = tick < GROW_TICKS ? (RADIUS + 1.0) * tick / GROW_TICKS
+                        : (RADIUS + 1) * (0.4 + 0.6 * wave);
+                for (int i = 0; i < pieces.size(); i++) {
+                    Piece piece = pieces.get(i);
+                    boolean visible = piece.dist() <= r && r < piece.max();
+                    if (shown[i] == null && visible) {
+                        shown[i] = w.spawn(piece.at(), ItemDisplay.class, d -> {
+                            d.setItemStack(model(piece.model()));
+                            Transformation t = piece.shape(); // item models are centred, so shift by half
+                            Vector3f mid = t.getLeftRotation().transform(new Vector3f(t.getScale()).mul(0.5f));
+                            if (piece.orb()) {
+                                d.setBillboard(Display.Billboard.CENTER);
+                                mid.set(0, 0, 0);
+                            } else {
+                                mid.add(t.getTranslation());
+                            }
+                            d.setTransformation(new Transformation(mid, t.getLeftRotation(), t.getScale(), t.getRightRotation()));
+                            d.setBrightness(new Display.Brightness(15, 15));
+                            d.setPersistent(false);
+                        });
+                        displays.add(shown[i]);
+                    } else if (shown[i] != null) {
+                        shown[i].setViewRange(visible ? 1f : 0f);
                     }
                 }
-                // matter streaming into the void, faster near the end
-                w.spawnParticle(Particle.REVERSE_PORTAL, center.clone().add(0, 1, 0),
-                        tick > LIFE_TICKS - 40 ? 120 : 20, RADIUS / 2.0, 1.5, RADIUS / 2.0, 0.05);
-                if (tick == LIFE_TICKS - 40) w.playSound(center, Sound.ENTITY_WARDEN_SONIC_CHARGE, 3f, 0.6f);
-                double r = Math.min(reach, RADIUS + 2);
+                spiral(center, r * 0.7, tick * 0.08);
                 Set<LivingEntity> inside = new HashSet<>();
                 for (Entity en : w.getNearbyEntities(center, r, 14, r)) {
                     if (!(en instanceof LivingEntity le) || en.equals(caster) || en instanceof ArmorStand || le.isDead()) continue;
@@ -332,19 +267,18 @@ public class VoidWand extends JavaPlugin implements Listener {
                 held.clear();
                 held.addAll(inside);
                 if (++tick >= LIFE_TICKS) {
-                    w.spawnParticle(Particle.REVERSE_PORTAL, center.clone().add(0, 1, 0), 600, 3, 1, 3, 0.4);
-                    w.playSound(center, Sound.ENTITY_WARDEN_SONIC_BOOM, 1.5f, 0.7f);
                     for (LivingEntity le : held) {
                         release(le);
                         le.damage(8, caster);
                         le.setVelocity(new Vector(0, 1.3, 0));
                     }
-                    for (int h = 0; h < 14; h += 2)
-                        w.spawnParticle(Particle.SONIC_BOOM, center.clone().add(0, h, 0), 1);
-                    w.spawnParticle(Particle.EXPLOSION_EMITTER, center.clone().add(0, 1, 0), 4, 3, 1, 3, 0);
-                    w.strikeLightningEffect(center);
-                    mine.forEach(Entity::remove);
-                    mine.forEach(displays::remove);
+                    w.spawnParticle(Particle.REVERSE_PORTAL, center.clone().add(0, 1, 0), 800, 3, 2, 3, 0.5);
+                    w.spawnParticle(Particle.END_ROD, center.clone().add(0, 1, 0), 250, 0.5, 0.5, 0.5, 0.35);
+                    for (Display d : shown) {
+                        if (d == null) continue;
+                        d.remove();
+                        displays.remove(d);
+                    }
                     cancel();
                 }
             }
