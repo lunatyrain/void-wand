@@ -11,6 +11,21 @@ jobs:
         with:
           distribution: temurin
           java-version: '25'
+          cache: maven
+      - name: Use a Maven Central mirror
+        run: |
+          mkdir -p ~/.m2
+          cat > ~/.m2/settings.xml <<'XML'
+          <settings>
+            <mirrors>
+              <mirror>
+                <id>google-central</id>
+                <mirrorOf>central</mirrorOf>
+                <url>https://maven-central.storage-download.googleapis.com/maven2/</url>
+              </mirror>
+            </mirrors>
+          </settings>
+          XML
       - run: mvn -B clean package
       - uses: actions/upload-artifact@v4
         with:
